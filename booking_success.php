@@ -8,18 +8,22 @@ require_once 'includes/booking_ui.php';
 require_once 'includes/image_helper.php';
 require_once 'includes/user_auth.php';
 require_once 'includes/settings.php';
+require_once 'includes/cancellation_helper.php';
 
 ensurePaymentMethodColumn($conn);
 ensureDepositColumns($conn);
+ensureCancellationTables($conn);
 requireUserLogin();
 
 $settings = getSettings($conn);
 $id = isset($_GET['id']) ? (int) $_GET['id'] : 0;
 $stmt = $conn->prepare(
     'SELECT bookings.*, bikes.name AS bike_name, bikes.brand AS bike_brand, bikes.color AS bike_color,
-            bikes.license_plate, bikes.price_per_day, bikes.image_url
+            bikes.license_plate, bikes.price_per_day, bikes.image_url,
+            cr.status AS cancellation_status, cr.admin_note AS cancellation_admin_note
      FROM bookings
      JOIN bikes ON bookings.bike_id = bikes.id
+     LEFT JOIN cancellation_requests cr ON cr.booking_id = bookings.id
      WHERE bookings.id = ? AND bookings.account_id = ?
      LIMIT 1'
 );
@@ -39,6 +43,9 @@ include 'includes/header.php';
         $payment_method = $booking['payment_method'] ?? 'transfer';
         $payment_status = $booking['payment_status'] ?? 'unpaid';
         $booking_status = $booking['booking_status'] ?? 'pending';
+        $cancellation_status = $booking['cancellation_status'] ?? null;
+        $has_cancellation = in_array($cancellation_status, ['requested', 'approved', 'refund_pending', 'refunded', 'cancelled_no_refund'], true);
+        $can_cancel_booking = cancellationCanRequest($booking) && (!$cancellation_status || $cancellation_status === 'rejected');
         $display_note = trim((string) ($booking['note'] ?? ''));
         $display_note = preg_replace('/^\[[^\]]+\]\s*/u', '', $display_note) ?? $display_note;
         ?>
@@ -86,6 +93,17 @@ include 'includes/header.php';
             </div>
         </div>
 
+        <?php if ($cancellation_status): ?>
+            <div class="customer-cancellation-box status-<?php echo htmlspecialchars($cancellation_status); ?> booking-success-cancellation-box">
+                <div class="customer-cancellation-head">
+                    <div><span><?php echo $is_en ? 'Cancellation' : 'การยกเลิก'; ?></span><strong><?php echo htmlspecialchars(cancellationStatusText($cancellation_status, $is_en ? 'en' : 'th')); ?></strong></div>
+                    <span class="cancellation-status-dot"></span>
+                </div>
+                <?php if (!empty($booking['cancellation_admin_note'])): ?><p><b><?php echo $is_en ? 'Shop note:' : 'หมายเหตุจากร้าน:'; ?></b> <?php echo nl2br(htmlspecialchars($booking['cancellation_admin_note'])); ?></p><?php endif; ?>
+                <a class="btn small secondary border" href="my_bookings.php#booking-<?php echo (int) $booking['id']; ?>"><?php echo $is_en ? 'View cancellation status' : 'ดูสถานะการยกเลิก'; ?></a>
+            </div>
+        <?php endif; ?>
+
         <div class="booking-success-layout">
             <div class="booking-success-main">
                 <div class="success-detail-card">
@@ -120,7 +138,7 @@ include 'includes/header.php';
                     <?php endif; ?>
                 </div>
 
-                <?php if ($payment_method === 'transfer' && !in_array($payment_status, ['paid', 'submitted'], true)): ?>
+                <?php if (!$has_cancellation && $payment_method === 'transfer' && !in_array($payment_status, ['paid', 'submitted'], true)): ?>
                     <section class="easy-payment-section" id="payment-form">
                         <div class="easy-payment-head">
                             <span class="step-kicker"><?php echo $is_en ? 'Next step' : 'ขั้นตอนถัดไป'; ?></span>
@@ -161,7 +179,7 @@ include 'includes/header.php';
                             </form>
                         </div>
                     </section>
-                <?php elseif ($payment_method === 'store_pay'): ?>
+                <?php elseif (!$has_cancellation && $payment_method === 'store_pay'): ?>
                     <div class="next-step-card store-pay-card">
                         <span class="next-step-icon">฿</span>
                         <div>
@@ -172,13 +190,13 @@ include 'includes/header.php';
                         </div>
                         <a class="btn secondary border" href="booking_guide.php"><?php echo $is_en ? 'View pickup guide' : 'ดูคู่มือรับรถ'; ?></a>
                     </div>
-                <?php elseif ($payment_status === 'submitted'): ?>
+                <?php elseif (!$has_cancellation && $payment_status === 'submitted'): ?>
                     <div class="next-step-card submitted-card">
                         <span class="next-step-icon">⌛</span>
                         <div><strong><?php echo $is_en ? 'Slip submitted successfully' : 'ส่งสลิปเรียบร้อยแล้ว'; ?></strong><p><?php echo htmlspecialchars(bookingNextStepText($booking)); ?></p></div>
                         <a class="btn secondary border" href="my_bookings.php"><?php echo $is_en ? 'Check status' : 'ตรวจสอบสถานะ'; ?></a>
                     </div>
-                <?php elseif ($payment_status === 'paid'): ?>
+                <?php elseif (!$has_cancellation && $payment_status === 'paid'): ?>
                     <div class="next-step-card paid-card">
                         <span class="next-step-icon">✓</span>
                         <div><strong><?php echo $is_en ? 'Payment confirmed' : 'ยืนยันการชำระเงินแล้ว'; ?></strong><p><?php echo htmlspecialchars(bookingNextStepText($booking)); ?></p></div>
@@ -201,6 +219,12 @@ include 'includes/header.php';
                 <div class="success-sidebar-actions">
                     <?php if (in_array($booking_status, ['approved', 'completed'], true)): ?>
                         <a class="btn" href="booking_confirmation.php?id=<?php echo (int) $booking['id']; ?>"><?php echo $is_en ? 'Open booking confirmation' : 'เปิดใบยืนยันการจอง'; ?></a>
+                    <?php endif; ?>
+                    <?php if ($can_cancel_booking): ?>
+                        <a class="btn danger-soft" href="cancellation_request.php?id=<?php echo (int) $booking['id']; ?>"><?php echo $is_en ? 'Cancel booking' : 'ขอยกเลิกการจอง'; ?></a>
+                    <?php endif; ?>
+                    <?php if (in_array($cancellation_status, ['refunded', 'cancelled_no_refund'], true)): ?>
+                        <a class="btn secondary border" href="cancellation_document.php?id=<?php echo (int) $booking['id']; ?>"><?php echo $is_en ? 'Cancellation document' : 'ใบยืนยันการยกเลิก'; ?></a>
                     <?php endif; ?>
                     <a class="btn<?php echo in_array($booking_status, ['approved', 'completed'], true) ? ' secondary border' : ''; ?>" href="my_bookings.php"><?php echo $is_en ? 'View my bookings' : 'ดูการจองของฉัน'; ?></a>
                     <a class="btn secondary border" href="bikes.php"><?php echo $is_en ? 'View more bikes' : 'ดูรถคันอื่น'; ?></a>

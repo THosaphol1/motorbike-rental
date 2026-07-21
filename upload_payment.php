@@ -5,8 +5,10 @@ require_once 'config/db.php';
 require_once 'includes/settings.php';
 require_once 'includes/user_auth.php';
 require_once 'includes/payment_helper.php';
+require_once 'includes/cancellation_helper.php';
 ensurePaymentMethodColumn($conn);
 ensureDepositColumns($conn);
+ensureCancellationTables($conn);
 
 $settings = getSettings($conn);
 $logged_user = isUserLoggedIn() ? currentUser($conn) : null;
@@ -25,8 +27,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $stmt->execute($logged_user ? [$booking_id, $logged_user['id']] : [$booking_id, $customer_phone]);
     $booking = $stmt->fetch(PDO::FETCH_ASSOC);
 
+    $cancellation = $booking ? cancellationRequestByBooking($conn, (int) $booking['id']) : null;
+    $cancellationBlocksPayment = $cancellation && ($cancellation['status'] ?? '') !== 'rejected';
+
     if (!$booking) {
         $error = currentLang() === 'en' ? 'Booking not found. Please check booking number and phone number.' : 'ไม่พบข้อมูลการจอง กรุณาตรวจสอบเลขที่การจองและเบอร์โทรศัพท์';
+    } elseif ($cancellationBlocksPayment) {
+        $error = currentLang() === 'en'
+            ? 'Payment cannot be submitted because this booking has a cancellation request.'
+            : 'ไม่สามารถส่งสลิปได้ เนื่องจากรายการนี้อยู่ในขั้นตอนยกเลิกการจอง';
     } elseif (($booking['payment_method'] ?? 'transfer') === 'store_pay') {
         $message = currentLang() === 'en' ? 'This booking is set to pay at the shop. No payment slip is required.' : 'รายการนี้เลือกจ่ายหน้าร้าน ไม่ต้องแนบสลิป';
     } elseif (!isset($_FILES['payment_slip']) || $_FILES['payment_slip']['error'] === UPLOAD_ERR_NO_FILE) {
@@ -71,6 +80,8 @@ if ($booking_id > 0 && !$booking) {
     $booking = $stmt->fetch(PDO::FETCH_ASSOC);
 }
 
+$cancellation = $booking ? cancellationRequestByBooking($conn, (int) $booking['id']) : null;
+$cancellation_blocks_payment = $cancellation && ($cancellation['status'] ?? '') !== 'rejected';
 $is_store_pay = $booking && (($booking['payment_method'] ?? 'transfer') === 'store_pay');
 include 'includes/header.php';
 ?>
@@ -113,7 +124,11 @@ include 'includes/header.php';
         </div>
     <?php endif; ?>
 
-    <?php if (!$is_store_pay): ?>
+    <?php if ($cancellation_blocks_payment): ?>
+        <div class="alert warning"><?php echo currentLang() === 'en' ? 'This booking is being cancelled. Payment upload is disabled.' : 'รายการนี้อยู่ในขั้นตอนยกเลิก ระบบจึงปิดการอัปโหลดสลิป'; ?></div>
+    <?php endif; ?>
+
+    <?php if (!$is_store_pay && !$cancellation_blocks_payment): ?>
         <form class="form-panel" method="post" enctype="multipart/form-data" accept-charset="UTF-8">
             <div class="form-grid">
                 <div class="field">
